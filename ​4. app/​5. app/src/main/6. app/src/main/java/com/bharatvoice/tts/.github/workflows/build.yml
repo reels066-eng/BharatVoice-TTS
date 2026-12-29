@@ -1,0 +1,332 @@
+package com.bharatvoice.tts
+
+import android.content.ContentValues
+import android.graphics.Color
+import android.net.Uri
+import android.os.*
+import android.provider.MediaStore
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
+import android.view.View
+import android.widget.*
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import kotlinx.coroutines.*
+import java.io.*
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.*
+import kotlin.coroutines.resume
+
+class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private var activeJob: Job? = null
+
+    private lateinit var langSpinner: Spinner
+    private lateinit var voiceSpinner: Spinner
+    private lateinit var textInput: EditText
+    private lateinit var speedSeek: SeekBar
+    private lateinit var pitchSeek: SeekBar
+    private lateinit var statusText: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var generateBtn: Button
+
+    private val languages = listOf(
+        "Hindi (hi-IN)" to Locale("hi", "IN"),
+        "Indian English (en-IN)" to Locale("en", "IN"),
+        "Bengali (bn-IN)" to Locale("bn", "IN"),
+        "Tamil (ta-IN)" to Locale("ta", "IN"),
+        "Telugu (te-IN)" to Locale("te", "IN"),
+        "Marathi (mr-IN)" to Locale("mr", "IN"),
+        "Gujarati (gu-IN)" to Locale("gu", "IN"),
+        "Kannada (kn-IN)" to Locale("kn", "IN"),
+        "Malayalam (ml-IN)" to Locale("ml", "IN"),
+        "Punjabi (pa-IN)" to Locale("pa", "IN"),
+        "Urdu (ur-IN)" to Locale("ur", "IN")
+    )
+    private var currentVoices: List<Voice> = emptyList()
+
+    private val pickTxt = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        uri?.let {
+            val content = contentResolver.openInputStream(it)?.bufferedReader()?.use { r -> r.readText() } ?: ""
+            textInput.setText(content)
+            statusText.text = "Loaded ${content.length} chars"
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        tts = TextToSpeech(this, this)
+
+        val root = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0B1020")) }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 48, 36, 48)
+        }
+
+        val title = TextView(this).apply {
+            text = "BharatVoice Ultra-Fast TTS"
+            textSize = 22f
+            setTextColor(Color.WHITE)
+        }
+        langSpinner = Spinner(this)
+        voiceSpinner = Spinner(this)
+
+        val loadBtn = Button(this).apply {
+            text = "Upload .TXT File (2+ Hour Supported)"
+            setOnClickListener { pickTxt.launch(arrayOf("text/plain")) }
+        }
+
+        textInput = EditText(this).apply {
+            hint = "Apni Hindi ya Indian language story yahan paste karein..."
+            setHintTextColor(Color.GRAY)
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#131C31"))
+            minLines = 7
+            maxLines = 12
+            setPadding(24, 24, 24, 24)
+        }
+
+        val speedLabel = TextView(this).apply { text = "Speed: 1.0x"; setTextColor(Color.LTGRAY) }
+        speedSeek = SeekBar(this).apply {
+            max = 150; progress = 50
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
+                    speedLabel.text = "Speed: %.2fx".format(0.5f + p / 100f)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+
+        val pitchLabel = TextView(this).apply { text = "Pitch: 1.0x (Low=Old/Deep, High=Child)"; setTextColor(Color.LTGRAY) }
+        pitchSeek = SeekBar(this).apply {
+            max = 140; progress = 50
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
+                    pitchLabel.text = "Pitch: %.2fx".format(0.5f + p / 100f)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+
+        generateBtn = Button(this).apply {
+            text = "Fast Generate Audio (.WAV in Downloads)"
+            setBackgroundColor(Color.parseColor("#F97316"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { startFastSynthesis() }
+        }
+
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100; progress = 0
+        }
+        statusText = TextView(this).apply {
+            text = "Initializing Indian TTS engine..."
+            setTextColor(Color.parseColor("#86EFAC"))
+        }
+
+        listOf<View>(
+            title, langSpinner, voiceSpinner, loadBtn, textInput,
+            speedLabel, speedSeek, pitchLabel, pitchSeek,
+            generateBtn, progressBar, statusText
+        ).forEach { v ->
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 14, 0, 14) }
+            box.addView(v, lp)
+        }
+
+        root.addView(box)
+        setContentView(root)
+
+        langSpinner.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item, languages.map { it.first }
+        )
+        langSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                refreshVoices(languages[pos].second)
+            }
+            override fun onNothingSelected(p: AdapterView<*>?) {}
+        }
+    }
+
+    override fun onInit(status: Int) {
+        ttsReady = (status == TextToSpeech.SUCCESS)
+        if (ttsReady) {
+            refreshVoices(languages[0].second)
+            statusText.text = "Ready! Fast offline/on-device TTS active."
+        } else {
+            statusText.text = "TTS init failed. Check Google Speech Services in phone settings."
+        }
+    }
+
+    private fun refreshVoices(locale: Locale) {
+        val engine = tts ?: return
+        if (!ttsReady) return
+        engine.language = locale
+        currentVoices = engine.voices
+            ?.filter { it.locale.language.equals(locale.language, ignoreCase = true) }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+        val names = if (currentVoices.isEmpty()) listOf("Default ${locale.displayLanguage} Voice")
+        else currentVoices.map { it.name }
+        voiceSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, names)
+    }
+
+    private fun splitChunks(text: String, maxChars: Int = 2600): List<String> {
+        val clean = text.replace(Regex("\\s+"), " ").trim()
+        if (clean.length <= maxChars) return if (clean.isEmpty()) emptyList() else listOf(clean)
+        val sents = clean.split(Regex("(?<=[।.!?])\\s+"))
+        val out = mutableListOf<String>()
+        var buf = StringBuilder()
+        for (s in sents) {
+            if (buf.length + s.length + 1 > maxChars && buf.isNotEmpty()) {
+                out.add(buf.toString().trim())
+                buf = StringBuilder()
+            }
+            buf.append(s).append(' ')
+        }
+        if (buf.isNotEmpty()) out.add(buf.toString().trim())
+        return out
+    }
+
+    private fun startFastSynthesis() {
+        if (!ttsReady) { statusText.text = "TTS not ready yet."; return }
+        val text = textInput.text.toString().trim()
+        if (text.isEmpty()) { statusText.text = "Please paste or upload text first."; return }
+
+        val engine = tts!!
+        engine.setSpeechRate(0.5f + speedSeek.progress / 100f)
+        engine.setPitch(0.5f + pitchSeek.progress / 100f)
+        if (currentVoices.isNotEmpty()) {
+            engine.voice = currentVoices[voiceSpinner.selectedItemPosition.coerceIn(currentVoices.indices)]
+        }
+
+        val chunks = splitChunks(text)
+        generateBtn.isEnabled = false
+        progressBar.progress = 0
+
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            val workDir = File(cacheDir, "tts_work").apply { deleteRecursively(); mkdirs() }
+            val wavFiles = mutableListOf<File>()
+            val startMs = System.currentTimeMillis()
+
+            for ((idx, chunk) in chunks.withIndex()) {
+                statusText.text = "Rendering chunk ${idx + 1} / ${chunks.size}..."
+                val f = File(workDir, "part_%05d.wav".format(idx))
+                val ok = synthesizeChunk(engine, chunk, f, "utt_$idx")
+                if (ok && f.exists() && f.length() > 44) wavFiles.add(f)
+                progressBar.progress = ((idx + 1) * 100) / chunks.size
+            }
+
+            if (wavFiles.isEmpty()) {
+                statusText.text = "Failed to synthesize audio."
+                generateBtn.isEnabled = true
+                return@launch
+            }
+
+            statusText.text = "Merging ${wavFiles.size} chunks into Downloads..."
+            val merged = File(workDir, "merged.wav")
+            val savedName = "BharatVoice_${System.currentTimeMillis()}.wav"
+            withContext(Dispatchers.IO) {
+                mergeWavStreaming(wavFiles, merged)
+                saveToDownloads(merged, savedName)
+            }
+            val sec = (System.currentTimeMillis() - startMs) / 1000.0
+            statusText.text = "DONE in %.1fs! Saved: Downloads/$savedName".format(sec)
+            generateBtn.isEnabled = true
+        }
+    }
+
+    private suspend fun synthesizeChunk(engine: TextToSpeech, text: String, outFile: File, id: String): Boolean =
+        suspendCancellableCoroutine { cont ->
+            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId == id && cont.isActive) cont.resume(true)
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    if (utteranceId == id && cont.isActive) cont.resume(false)
+                }
+            })
+            val res = engine.synthesizeToFile(text, Bundle(), outFile, id)
+            if (res != TextToSpeech.SUCCESS && cont.isActive) cont.resume(false)
+        }
+
+    private fun mergeWavStreaming(parts: List<File>, output: File) {
+        var sampleRate = 22050
+        var channels = 1
+        var bitsPerSample = 16
+        var totalPcm = 0L
+
+        RandomAccessFile(output, "rw").use { raf ->
+            raf.write(ByteArray(44))
+            val buf = ByteArray(65536)
+            for ((index, file) in parts.withIndex()) {
+                FileInputStream(file).use { fis ->
+                    val hdr = ByteArray(44)
+                    if (fis.read(hdr) == 44 && index == 0) {
+                        val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+                        channels = bb.getShort(22).toInt()
+                        sampleRate = bb.getInt(24)
+                        bitsPerSample = bb.getShort(34).toInt()
+                    }
+                    var n: Int
+                    while (fis.read(buf).also { n = it } != -1) {
+                        raf.write(buf, 0, n)
+                        totalPcm += n
+                    }
+                }
+            }
+            raf.seek(0)
+            raf.write(buildWavHeader(totalPcm, sampleRate, channels, bitsPerSample))
+        }
+    }
+
+    private fun buildWavHeader(pcmLen: Long, sampleRate: Int, channels: Int, bits: Int): ByteArray {
+        val byteRate = sampleRate * channels * bits / 8
+        val blockAlign = (channels * bits / 8).toShort()
+        val bb = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put("RIFF".toByteArray())
+        bb.putInt((36 + pcmLen).toInt())
+        bb.put("WAVEfmt ".toByteArray())
+        bb.putInt(16)
+        bb.putShort(1)
+        bb.putShort(channels.toShort())
+        bb.putInt(sampleRate)
+        bb.putInt(byteRate)
+        bb.putShort(blockAlign)
+        bb.putShort(bits.toShort())
+        bb.put("data".toByteArray())
+        bb.putInt(pcmLen.toInt())
+        return bb.array()
+    }
+
+    private fun saveToDownloads(src: File, fileName: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val cv = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "audio/wav")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return
+            contentResolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } }
+        } else {
+            val dst = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), fileName)
+            src.copyTo(dst, overwrite = true)
+        }
+    }
+
+    override fun onDestroy() {
+        activeJob?.cancel()
+        tts?.shutdown()
+        super.onDestroy()
+    }
+}
